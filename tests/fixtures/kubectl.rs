@@ -50,11 +50,12 @@ fn main() {
     }
     for client in listener.incoming() {
         let mut client = client.unwrap();
-        // Let the client initiate close so Windows can immediately rebind the listener.
-        client.read_to_end(&mut Vec::new()).unwrap();
         client.write_all(args[4].as_bytes()).unwrap();
+        // Wait for the client to receive the response before simulating a lost pod.
+        client.read_to_end(&mut Vec::new()).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
         if args[4] == "service/api" {
-            exit(1);
+            return;
         }
     }
 }

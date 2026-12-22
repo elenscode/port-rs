@@ -212,14 +212,15 @@ async fn discovery_profile_lifecycle_and_retries() {
     until(&mut app.manager, pod.id, Status::Running).await;
     assert_eq!(app.manager.status(conflict.id), Status::Failed);
     assert_eq!(app.manager.status(f.id), Status::Running);
-    let mut response = String::new();
+    const EXPECTED: &[u8] = b"service/api";
+    let mut response = [0; EXPECTED.len()];
     let mut client = TcpStream::connect(("127.0.0.1", local)).unwrap();
-    client.shutdown(std::net::Shutdown::Write).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    client.read_to_string(&mut response).unwrap();
-    assert_eq!(response, "service/api");
+    client.read_exact(&mut response).unwrap();
+    assert_eq!(response, EXPECTED);
+    client.shutdown(std::net::Shutdown::Write).unwrap();
     drop(client);
     until(&mut app.manager, f.id, Status::Retrying(1)).await;
     until(&mut app.manager, f.id, Status::Running).await;
