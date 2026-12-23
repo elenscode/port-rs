@@ -351,6 +351,8 @@ fn form(frame: &mut Frame, editor: &Editor) {
                 .wrap(Wrap { trim: true }),
             extra,
         );
+    } else if editor.loading() && editor.picker.is_none() {
+        frame.render_widget(Line::from("Reading kubectl context…").fg(MUTED), extra);
     } else if !editor.profile {
         let preview = format!(
             "127.0.0.1:{} → {}/{}:{}",
@@ -369,13 +371,17 @@ fn form(frame: &mut Frame, editor: &Editor) {
     let shortcuts = if editor.profile {
         "Ctrl+U Clear\nEnter Save   Esc Cancel"
     } else if editor.field == Field::Type {
-        "Space Change type   Tab Next\nEnter Save   Esc Cancel"
+        "F2 Browse targets   Space Change type\nEnter Save   Esc Cancel"
+    } else if editor.field == Field::Target {
+        "F2 Browse Services / Pods   Tab Next\nEnter Save   Esc Cancel"
+    } else if editor.field == Field::Remote {
+        "F2 Browse TCP ports   Tab Next\nEnter Save   Esc Cancel"
     } else {
         "F2 Browse   Tab Next   Ctrl+U Clear\nEnter Save   Esc Cancel"
     };
     frame.render_widget(Paragraph::new(shortcuts).fg(ACCENT), help);
     if let Some(picker) = &editor.picker {
-        choices(frame, editor.field, picker);
+        choices(frame, editor, picker);
     } else if let Some(pos) = cursor {
         frame.set_cursor_position(pos);
     }
@@ -397,13 +403,39 @@ fn input_line(frame: &mut Frame, input: &Input, area: Rect, active: bool) -> (u1
     (area.x.saturating_add(x - scroll), area.y)
 }
 
-fn choices(frame: &mut Frame, field: Field, picker: &Picker) {
-    let inner = popup(frame, &format!("Find {}", field.label()), 64, 16);
-    let [filter, list, help] = Layout::vertical([Length(1), Min(1), Length(1)]).areas(inner);
+fn choices(frame: &mut Frame, editor: &Editor, picker: &Picker) {
+    let title = match picker.target_kind {
+        Some(Kind::Service) => "Find Services".to_owned(),
+        Some(Kind::Pod) => "Find Pods".to_owned(),
+        None => match editor.field {
+            Field::Context => "Find Context · * kubectl current".to_owned(),
+            Field::Remote => format!(
+                "TCP ports · {}/{}",
+                editor.kind.resource(),
+                editor.value(Field::Target)
+            ),
+            field => format!("Find {}", field.label()),
+        },
+    };
+    let inner = popup(frame, &title, 64, 16);
+    let scoped = picker.target_kind.is_some() || editor.field == Field::Remote;
+    let [scope, filter, list, help] =
+        Layout::vertical([Length(u16::from(scoped)), Length(1), Min(1), Length(1)]).areas(inner);
+    if scoped {
+        frame.render_widget(
+            Line::from(format!(
+                "{} · {}",
+                editor.value(Field::Context),
+                editor.value(Field::Namespace)
+            ))
+            .fg(Color::Gray),
+            scope,
+        );
+    }
     let cursor = input_line(frame, &picker.filter, filter, true);
     frame.set_cursor_position(cursor);
     let items = picker.filtered();
-    if picker.loading() {
+    if editor.loading() {
         frame.render_widget(Paragraph::new("Loading…").fg(MUTED), list);
     } else if !picker.error.is_empty() {
         frame.render_widget(
@@ -413,7 +445,12 @@ fn choices(frame: &mut Frame, field: Field, picker: &Picker) {
             list,
         );
     } else if items.is_empty() {
-        frame.render_widget(Paragraph::new("No matches. Esc to enter manually."), list);
+        let message = if editor.field == Field::Remote && picker.filter.text.is_empty() {
+            "No TCP ports declared. Press Esc to enter a port manually."
+        } else {
+            "No matches. Esc to enter manually."
+        };
+        frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: true }), list);
     } else {
         let widget = List::new(items.iter().map(|c| c.label.as_str()))
             .highlight_symbol("▸ ")
@@ -424,8 +461,10 @@ fn choices(frame: &mut Frame, field: Field, picker: &Picker) {
             &mut ListState::default().with_selected(Some(picker.selected)),
         );
     }
-    frame.render_widget(
-        Line::from("Type to filter   Enter Use   Esc Back").fg(ACCENT),
-        help,
-    );
+    let shortcuts = match picker.target_kind {
+        Some(Kind::Service) => "Tab Pods   Enter Ports   Esc Back",
+        Some(Kind::Pod) => "Tab Services   Enter Ports   Esc Back",
+        None => "Type to filter   Enter Use   Esc Back",
+    };
+    frame.render_widget(Line::from(shortcuts).fg(ACCENT), help);
 }

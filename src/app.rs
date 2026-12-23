@@ -32,10 +32,8 @@ pub enum Dialog {
 
 impl Dialog {
     pub async fn lookup(&mut self) {
-        if let Self::Edit(editor) = self
-            && let Some(picker) = &mut editor.picker
-        {
-            return picker.receive().await;
+        if let Self::Edit(editor) = self {
+            return editor.receive().await;
         }
         pending().await
     }
@@ -100,19 +98,15 @@ impl App {
     fn edit(&mut self, editing: bool) -> Result<()> {
         let editor = match self.focus {
             Focus::Profiles => Editor::profile(editing.then_some(&self.profile().name)),
-            Focus::Forwards => {
-                let current = if editing {
-                    let f = self.selected().context("Select a forward first")?;
-                    ensure!(
-                        !self.manager.status(f.id).active(),
-                        "Stop the forward before editing"
-                    );
-                    Some(f)
-                } else {
-                    None
-                };
-                Editor::forward(current)
+            Focus::Forwards if editing => {
+                let f = self.selected().context("Select a forward first")?;
+                ensure!(
+                    !self.manager.status(f.id).active(),
+                    "Stop the forward before editing"
+                );
+                Editor::forward(Some(f))
             }
+            Focus::Forwards => Editor::new_forward(self.kube.clone()),
         };
         self.dialog = Dialog::Edit(Box::new(editor));
         Ok(())
