@@ -24,6 +24,7 @@ impl Default for Kubectl {
 
 #[derive(Debug)]
 pub enum Query {
+    CurrentContext,
     Contexts,
     Namespaces,
     Targets(Kind),
@@ -34,7 +35,11 @@ pub enum Query {
 pub struct Choice {
     pub value: String,
     pub label: String,
+    pub context_namespace: Option<String>,
 }
+
+// Ask kubectl to merge KUBECONFIG and return only the fields the editor needs.
+const CONTEXTS: &str = r#"jsonpath={.current-context}{"\n"}{range .contexts[*]}{.name}{"\t"}{.context.namespace}{"\n"}{end}"#;
 
 impl Kubectl {
     fn command(&self) -> Command {
@@ -63,8 +68,8 @@ impl Kubectl {
         namespace: &str,
     ) -> Result<Vec<Choice>> {
         let mut cmd = self.command();
-        if matches!(query, Query::Contexts) {
-            cmd.args(["config", "get-contexts", "-o", "name"]);
+        if matches!(query, Query::CurrentContext | Query::Contexts) {
+            cmd.args(["config", "view", "-o", CONTEXTS]);
         } else {
             ensure!(!context.trim().is_empty(), "Enter a context first");
             cmd.arg(format!("--context={context}"))
@@ -85,7 +90,7 @@ impl Kubectl {
                     validate_resource("Target", name, true)?;
                     cmd.args([kind.resource(), name, "-o", "json"]);
                 }
-                Query::Contexts => unreachable!(),
+                Query::CurrentContext | Query::Contexts => unreachable!(),
             }
         }
         let output = timeout(Duration::from_secs(15), cmd.output())
@@ -97,28 +102,56 @@ impl Kubectl {
             "{}",
             clean(&String::from_utf8_lossy(&output.stderr))
         );
-        if let Query::Ports(kind, _) = query {
-            return port_choices(kind, &output.stdout);
+        match query {
+            Query::CurrentContext | Query::Contexts => {
+                return context_choices(
+                    std::str::from_utf8(&output.stdout)?,
+                    matches!(query, Query::CurrentContext),
+                );
+            }
+            Query::Ports(kind, _) => return port_choices(kind, &output.stdout),
+            _ => {}
         }
         let mut values: Vec<_> = String::from_utf8(output.stdout)?
             .lines()
             .filter(|s| !s.is_empty())
             .map(|line| {
-                // Context names can themselves contain slashes (for example, EKS ARNs).
-                let name = if matches!(query, Query::Contexts) {
-                    line
-                } else {
-                    line.rsplit('/').next().unwrap()
-                };
+                let name = line.rsplit('/').next().unwrap();
                 Choice {
                     value: name.to_owned(),
                     label: name.to_owned(),
+                    context_namespace: None,
                 }
             })
             .collect();
         values.sort_by(|a, b| a.value.cmp(&b.value));
         Ok(values)
     }
+}
+
+fn context_choices(data: &str, current_only: bool) -> Result<Vec<Choice>> {
+    let mut lines = data.lines();
+    let current = lines.next().unwrap_or_default();
+    let mut choices = Vec::new();
+    for line in lines {
+        let (name, namespace) = line.split_once('\t').context("Invalid kubectl context")?;
+        if current_only && name != current {
+            continue;
+        }
+        let namespace = if namespace.is_empty() {
+            "default"
+        } else {
+            namespace
+        };
+        let marker = if name == current { "* " } else { "  " };
+        choices.push(Choice {
+            value: name.to_owned(),
+            label: format!("{marker}{name}  ({namespace})"),
+            context_namespace: Some(namespace.to_owned()),
+        });
+    }
+    choices.sort_by(|a, b| a.value.cmp(&b.value));
+    Ok(choices)
 }
 
 pub fn clean(line: &str) -> String {
@@ -173,7 +206,11 @@ fn port_choices(kind: Kind, data: &[u8]) -> Result<Vec<Choice>> {
             let label = p
                 .name
                 .map_or_else(|| value.clone(), |name| format!("{value} ({name})"));
-            Choice { value, label }
+            Choice {
+                value,
+                label,
+                context_namespace: None,
+            }
         })
         .collect())
 }
@@ -182,6 +219,19 @@ fn port_choices(kind: Kind, data: &[u8]) -> Result<Vec<Choice>> {
 mod tests {
     use super::*;
     use crate::config::sample;
+
+    #[test]
+    fn context_defaults_and_missing_current() {
+        let data = "team/test cluster\r\nprod\tops\r\nteam/test cluster\t\r\n";
+        let choices = context_choices(data, true).unwrap();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].value, "team/test cluster");
+        assert_eq!(choices[0].context_namespace.as_deref(), Some("default"));
+        for data in ["\n", "\nprod\tops\n", "missing\nprod\tops\n"] {
+            assert!(context_choices(data, true).unwrap().is_empty());
+        }
+        assert_eq!(context_choices("\nprod\tops\n", false).unwrap().len(), 1);
+    }
 
     #[test]
     fn forward_args_are_scoped_and_literal() {
@@ -215,7 +265,8 @@ mod tests {
             port_choices(Kind::Service, service).unwrap(),
             [Choice {
                 value: "80".into(),
-                label: "80 (http)".into()
+                label: "80 (http)".into(),
+                context_namespace: None,
             }]
         );
         let pod = br#"{"spec":{"containers":[{},{"ports":[{"containerPort":5000},{"containerPort":9000}]},{"ports":[{"containerPort":5000}]}]}}"#;

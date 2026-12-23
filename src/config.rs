@@ -47,6 +47,13 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Service => Self::Pod,
+            Self::Pod => Self::Service,
+        }
+    }
+
     pub fn resource(self) -> &'static str {
         match self {
             Self::Service => "service",

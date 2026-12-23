@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::{
     app::{App, Dialog},
     config::{Config, Kind, Profile, sample},
+    editor::{Editor, Field},
     forward::{Manager, Status},
     kube::Kubectl,
     ui,
@@ -50,11 +51,11 @@ fn render(app: &mut App, width: u16, height: u16) -> String {
         .join("\n")
 }
 
-#[test]
-fn keyboard_crud_and_layouts() {
+#[tokio::test]
+async fn keyboard_crud_and_layouts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    let mut app = App::open(path.clone(), Kubectl::default()).unwrap();
+    let mut app = App::open(path.clone(), Kubectl(dir.path().join("missing"))).unwrap();
     assert!(render(&mut app, 88, 24).contains("No forwards yet"));
     type_keys(&mut app, "\ta개발\n\ta");
     assert!(render(&mut app, 40, 13).contains("Enter Save"));
@@ -105,12 +106,141 @@ fn failed_write_keeps_editor_and_config() {
 
 async fn choose(app: &mut App, search: &str) {
     key(app, KeyCode::F(2));
+    select_item(app, search).await;
+    assert!(editor(app).picker.is_none());
+}
+
+async fn select_item(app: &mut App, search: &str) {
     type_keys(app, search);
-    timeout(Duration::from_secs(5), app.dialog.lookup())
-        .await
-        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while editor(app).loading() {
+            app.dialog.lookup().await;
+        }
+    })
+    .await
+    .unwrap();
     key(app, KeyCode::Enter);
-    assert!(matches!(app.dialog, Dialog::Edit(ref e) if e.picker.is_none()));
+}
+
+fn editor(app: &App) -> &Editor {
+    let Dialog::Edit(editor) = &app.dialog else {
+        panic!("expected editor");
+    };
+    editor
+}
+
+#[tokio::test]
+async fn kubectl_defaults_and_scoped_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut app = App::open(path.clone(), compile_fixture(dir.path())).unwrap();
+    type_keys(&mut app, "aAPI\t");
+    app.dialog.lookup().await;
+    assert_eq!(editor(&app).value(Field::Context), "staging");
+    assert_eq!(editor(&app).value(Field::Namespace), "ops");
+    key(&mut app, KeyCode::F(2));
+    app.dialog.lookup().await;
+    let screen = render(&mut app, 80, 24);
+    assert!(screen.contains("* staging  (ops)"), "{screen}");
+    type_keys(&mut app, "\x1b\t");
+    choose(&mut app, "qa").await;
+    assert_eq!(editor(&app).value(Field::Namespace), "qa");
+    key(&mut app, KeyCode::BackTab);
+    choose(&mut app, "team/dev").await;
+    assert_eq!(editor(&app).value(Field::Namespace), "frontend");
+    type_keys(&mut app, "\t");
+    choose(&mut app, "back").await;
+    type_keys(&mut app, "\t\tapi\t80\t8080\n");
+    let saved = Config::load(&path).unwrap();
+    let forward = &saved.profiles[0].forwards[0];
+    assert_eq!(forward.context, "team/dev");
+    assert_eq!(forward.namespace, "backend");
+    type_keys(&mut app, "e\t");
+    assert!(!editor(&app).loading());
+    choose(&mut app, "").await;
+    assert_eq!(editor(&app).value(Field::Context), "team/dev");
+    assert_eq!(editor(&app).value(Field::Namespace), "backend");
+    type_keys(&mut app, "\x1ba\t");
+    app.event(Event::Paste("other".into()));
+    assert!(!editor(&app).loading());
+    assert_eq!(editor(&app).value(Field::Context), "other");
+    assert_eq!(editor(&app).value(Field::Namespace), "");
+    type_keys(&mut app, "\x1ba\t\t");
+    choose(&mut app, "qa").await;
+    assert_eq!(editor(&app).value(Field::Context), "staging");
+    assert_eq!(editor(&app).value(Field::Namespace), "qa");
+}
+
+#[tokio::test]
+async fn browse_pods_and_choose_declared_tcp_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut app = App::open(path.clone(), compile_fixture(dir.path())).unwrap();
+    type_keys(&mut app, "aWorker\t\t");
+    choose(&mut app, "qa").await;
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::F(2));
+    app.dialog.lookup().await;
+    let screen = render(&mut app, 80, 24);
+    assert!(screen.contains("Find Services") && screen.contains("worker"));
+    assert!(screen.contains("staging · qa"), "{screen}");
+    key(&mut app, KeyCode::Tab);
+    app.dialog.lookup().await;
+    let screen = render(&mut app, 40, 13);
+    assert!(
+        screen.contains("Find Pods") && screen.contains("worker-0"),
+        "{screen}"
+    );
+    select_item(&mut app, "worker").await;
+    app.dialog.lookup().await;
+    let screen = render(&mut app, 80, 24);
+    assert!(screen.contains("TCP ports · pod/worker-0"), "{screen}");
+    assert_eq!(screen.matches("8080").count(), 1);
+    assert!(screen.contains("9090 (metrics)") && !screen.contains("53"));
+    select_item(&mut app, "metrics").await;
+    type_keys(&mut app, "\t19090\n");
+    let saved = Config::load(&path).unwrap();
+    let f = &saved.profiles[0].forwards[0];
+    assert_eq!(f.kind, Kind::Pod);
+    assert_eq!(f.target, "worker-0");
+    assert_eq!(f.remote_port, 9090);
+
+    // Switching lists and cancelling must not change the saved selection.
+    type_keys(&mut app, "e\t\t\t\t");
+    key(&mut app, KeyCode::F(2));
+    type_keys(&mut app, "\t\x1b");
+    assert!(!editor(&app).loading());
+    assert_eq!(editor(&app).kind, Kind::Pod);
+    assert_eq!(editor(&app).value(Field::Remote), "9090");
+    key(&mut app, KeyCode::F(2));
+    select_item(&mut app, "no-ports").await;
+    assert_eq!(editor(&app).value(Field::Remote), "");
+    app.dialog.lookup().await;
+    assert!(render(&mut app, 40, 13).contains("No TCP ports declared"));
+    type_keys(&mut app, "\x1b7654");
+    assert_eq!(editor(&app).value(Field::Remote), "7654");
+    for _ in 0..3 {
+        key(&mut app, KeyCode::BackTab);
+    }
+    choose(&mut app, "ops").await;
+    assert_eq!(editor(&app).value(Field::Target), "");
+    assert_eq!(editor(&app).value(Field::Remote), "");
+    assert_eq!(editor(&app).value(Field::Local), "19090");
+}
+
+#[tokio::test]
+async fn manual_entry_without_kubectl() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::open(
+        dir.path().join("config.toml"),
+        Kubectl(dir.path().join("missing")),
+    )
+    .unwrap();
+    type_keys(&mut app, "a");
+    app.dialog.lookup().await;
+    assert!(editor(&app).error.contains("Cannot run kubectl"));
+    type_keys(&mut app, "api\tmanual\tbackend\t\tapi\t80\t8080\n");
+    assert_eq!(app.selected().unwrap().context, "manual");
 }
 
 async fn until(manager: &mut Manager, id: Uuid, expected: Status) {
@@ -160,12 +290,15 @@ async fn discovery_profile_lifecycle_and_retries() {
     key(&mut app, KeyCode::F(2));
     app.dialog.lookup().await;
     assert!(render(&mut app, 80, 24).contains("Forbidden"));
-    type_keys(&mut app, "\x1b");
-    key(&mut app, KeyCode::BackTab);
-    type_keys(&mut app, " \t");
-    choose(&mut app, "api").await;
     type_keys(&mut app, "\t");
-    choose(&mut app, "http").await;
+    select_item(&mut app, "api").await;
+    assert_eq!(editor(&app).kind, Kind::Service);
+    assert_eq!(editor(&app).field, Field::Remote);
+    app.dialog.lookup().await;
+    let screen = render(&mut app, 80, 24);
+    assert!(screen.contains("TCP ports · service/api"), "{screen}");
+    assert!(screen.contains("80 (http)") && screen.contains("443 (https)"));
+    select_item(&mut app, "80").await;
     let [local, denied_port, pod_port, unstable_port] = free_ports();
     type_keys(&mut app, &format!("\t{local}\n"));
     let f = app.selected().unwrap().clone();

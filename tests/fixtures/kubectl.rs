@@ -8,23 +8,47 @@ use std::{
 
 fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    if args == ["config", "get-contexts", "-o", "name"] {
-        println!("staging\nteam/dev");
+    if args.starts_with(&["config".into(), "view".into(), "-o".into()]) {
+        assert_eq!(args.len(), 4);
+        assert_eq!(
+            args[3],
+            r#"jsonpath={.current-context}{"\n"}{range .contexts[*]}{.name}{"\t"}{.context.namespace}{"\n"}{end}"#
+        );
+        println!("staging\nteam/dev\tfrontend\nstaging\tops");
         return;
     }
     if args.iter().any(|s| s == "get") {
-        assert_eq!(args[0], "--context=team/dev");
         assert_eq!(args[1], "--request-timeout=10s");
         if args[2] == "get" {
             assert_eq!(args[3], "namespaces");
-            println!("namespace/backend\nnamespace/frontend");
+            match args[0].as_str() {
+                "--context=team/dev" => println!("namespace/backend\nnamespace/frontend"),
+                "--context=staging" => println!("namespace/ops\nnamespace/qa"),
+                _ => panic!("unexpected context"),
+            }
             return;
         }
+        assert_eq!(args[3], "get");
+        if args[0] == "--context=staging" {
+            assert_eq!(args[2], "--namespace=qa");
+            let output = match (args[4].as_str(), args[5].as_str()) {
+                ("service", "-o") => "service/worker\nservice/api",
+                ("pod", "-o") => "pod/worker-0\npod/no-ports",
+                ("pod", "worker-0") => {
+                    r#"{"spec":{"containers":[{"ports":[{"containerPort":8080,"name":"http"},{"containerPort":53,"protocol":"UDP"}]},{"ports":[{"containerPort":9090,"name":"metrics"},{"containerPort":8080}]}]}}"#
+                }
+                ("pod", "no-ports") => r#"{"spec":{"containers":[{}]}}"#,
+                _ => panic!("unexpected query"),
+            };
+            println!("{output}");
+            return;
+        }
+        assert_eq!(args[0], "--context=team/dev");
         assert_eq!(args[2], "--namespace=backend");
         match args[4].as_str() {
             "service" if args[5] == "api" => {
                 println!(
-                    r#"{{"spec":{{"ports":[{{"port":80,"name":"http","targetPort":8080}}]}}}}"#
+                    r#"{{"spec":{{"ports":[{{"port":80,"name":"http","targetPort":8080}},{{"port":443,"name":"https","targetPort":8443}}]}}}}"#
                 );
             }
             "service" => println!("service/auth\nservice/api"),
