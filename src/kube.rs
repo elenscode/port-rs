@@ -4,7 +4,10 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use tokio::{process::Command, time::timeout};
 
-use crate::config::{Forward, Kind, validate_resource};
+use crate::{
+    access::AccessError,
+    config::{Forward, Kind, validate_resource},
+};
 
 #[derive(Clone)]
 pub struct Kubectl(pub PathBuf);
@@ -97,11 +100,19 @@ impl Kubectl {
             .await
             .context("kubectl lookup timed out")?
             .context("Cannot run kubectl")?;
-        ensure!(
-            output.status.success(),
-            "{}",
-            clean(&String::from_utf8_lossy(&output.stderr))
-        );
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if let Some(issue) = AccessError::lookup(&query, context, namespace, &stderr) {
+                return Err(issue.into());
+            }
+            let message = clean(&stderr);
+            ensure!(
+                !message.is_empty(),
+                "kubectl lookup failed ({})",
+                output.status
+            );
+            anyhow::bail!("{message}");
+        }
         match query {
             Query::CurrentContext | Query::Contexts => {
                 return context_choices(

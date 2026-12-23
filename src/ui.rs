@@ -13,6 +13,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
+    access::AccessError,
     app::{App, Dialog, Focus},
     config::Kind,
     editor::{Editor, Field, Input, Picker},
@@ -87,16 +88,22 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             _ => {}
         }
     }
+    let issues = app.manager.access_log.len();
     frame.render_widget(
         Line::from(vec![
             " port-rs ".black().on_light_cyan().bold(),
-            if area.width > 65 {
+            if area.width >= 84 {
                 "  Kubernetes port forwarding  ".fg(MUTED)
             } else {
-                "  ".into()
+                " ".into()
             },
-            format!("● {running} running   ").light_green(),
+            if area.width < 55 {
+                format!("{running} up  ").light_green()
+            } else {
+                format!("● {running} running   ").light_green()
+            },
             format!("× {failed} failed").fg(if failed == 0 { MUTED } else { ERROR }),
+            format!("  w Access {issues}").fg(if issues == 0 { MUTED } else { Color::Yellow }),
         ]),
         header,
     );
@@ -112,7 +119,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     details(frame, app, info);
     if show_logs {
-        log_panel(frame, app, logs, None);
+        log_panel(frame, app, logs, None, false);
     }
     let hints = if area.width >= 78 {
         " a Add   e Edit   d Delete   Space Toggle   r Restart   l Logs   Tab Focus\n s Start profile   x Stop profile   ↑↓ Move   ? Help   q Quit"
@@ -142,13 +149,22 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             );
             frame.render_widget(Line::from("y Delete    n / Esc Cancel").fg(ERROR), hint);
         }
-        Dialog::Logs(offset) => {
+        Dialog::Logs(offset) | Dialog::AccessLogs(offset) => {
+            let access = matches!(app.dialog, Dialog::AccessLogs(_));
             let offset = *offset;
             frame.render_widget(Clear, area);
-            let [detail, rect, hint] = Layout::vertical([Length(2), Min(1), Length(1)]).areas(area);
-            details(frame, app, detail);
-            let actual = log_panel(frame, app, rect, Some(offset));
-            app.dialog = Dialog::Logs(actual);
+            let [detail, rect, hint] =
+                Layout::vertical([Length(if access { 0 } else { 2 }), Min(1), Length(1)])
+                    .areas(area);
+            if !access {
+                details(frame, app, detail);
+            }
+            let actual = log_panel(frame, app, rect, Some(offset), access);
+            app.dialog = if access {
+                Dialog::AccessLogs(actual)
+            } else {
+                Dialog::Logs(actual)
+            };
             frame.render_widget(
                 Line::from(" ↑↓ Scroll  End Latest  Esc Back").fg(ACCENT),
                 hint,
@@ -268,16 +284,39 @@ fn details(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn log_panel(frame: &mut Frame, app: &App, area: Rect, offset: Option<usize>) -> usize {
-    let block = panel("Logs · UTC", offset.is_some()).padding(Padding::horizontal(1));
+fn log_panel(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    offset: Option<usize>,
+    access: bool,
+) -> usize {
+    let (title, logs) = if access {
+        (
+            "Access log · all profiles · UTC",
+            Some(&app.manager.access_log),
+        )
+    } else {
+        (
+            "Logs · UTC",
+            app.selected()
+                .and_then(|f| app.manager.session(f.id))
+                .map(|s| &s.logs),
+        )
+    };
+    let block = panel(title, offset.is_some()).padding(Padding::horizontal(1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let Some(session) = app.selected().and_then(|f| app.manager.session(f.id)) else {
-        frame.render_widget(Line::from("No activity").fg(MUTED), inner);
+    let Some(logs) = logs.filter(|logs| !logs.is_empty()) else {
+        let message = if access {
+            "No access warnings or errors"
+        } else {
+            "No activity"
+        };
+        frame.render_widget(Line::from(message).fg(MUTED), inner);
         return 0;
     };
-    let lines: Vec<_> = session
-        .logs
+    let lines: Vec<_> = logs
         .iter()
         .rev()
         .take(if offset.is_none() {
@@ -286,7 +325,16 @@ fn log_panel(frame: &mut Frame, app: &App, area: Rect, offset: Option<usize>) ->
             usize::MAX
         })
         .rev()
-        .map(|s| Line::from(s.as_str()))
+        .map(|s| {
+            let line = Line::from(s.as_str());
+            if s.contains("[WARN]") {
+                line.fg(Color::Yellow)
+            } else if s.contains("[ERROR]") {
+                line.fg(ERROR)
+            } else {
+                line
+            }
+        })
         .collect();
     let widget = Paragraph::new(lines).wrap(Wrap { trim: false });
     let bottom = widget
@@ -300,7 +348,7 @@ fn log_panel(frame: &mut Frame, app: &App, area: Rect, offset: Option<usize>) ->
 fn help(frame: &mut Frame, app: &App) {
     let inner = popup(frame, "Keyboard · any key to return", 72, 16);
     frame.render_widget(Paragraph::new(format!(
-        "Tab         Switch profiles / forwards\n↑ ↓ or j k  Select a row\na e d       Add, edit, delete focused row\nSpace / r   Toggle / restart forward\ns / x       Start / stop profile\nl           View logs and details\nq / Ctrl+C  Stop all and quit\n\nFORM   Tab / Shift+Tab move   F2 browse\n       Space toggle Service / Pod\n       Ctrl+U clear   Enter save\n       Esc cancel\n\nConfig  {}", app.path.display()
+        "Tab         Switch profiles / forwards\n↑ ↓ or j k  Select a row\na e d       Add, edit, delete focused row\nSpace / r   Toggle / restart forward\ns / x       Start / stop profile\nl / w       Forward logs / access warnings and errors\nq / Ctrl+C  Stop all and quit\n\nFORM   Tab / Shift+Tab move   F2 browse\n       Space toggle Service / Pod\n       Ctrl+U clear   Enter save\n       Esc cancel\n\nConfig  {}", app.path.display()
     )).wrap(Wrap { trim:false }), inner);
 }
 
@@ -437,11 +485,19 @@ fn choices(frame: &mut Frame, editor: &Editor, picker: &Picker) {
     let items = picker.filtered();
     if editor.loading() {
         frame.render_widget(Paragraph::new("Loading…").fg(MUTED), list);
-    } else if !picker.error.is_empty() {
+    } else if let Some(error) = &picker.error {
+        let (message, color) = match error.downcast_ref::<AccessError>() {
+            Some(issue) => (
+                format!(
+                    "{}\n\n{}\n\nMain menu: w Access log",
+                    issue.message, issue.hint
+                ),
+                if issue.warning { Color::Yellow } else { ERROR },
+            ),
+            None => (format!("{error:#}"), ERROR),
+        };
         frame.render_widget(
-            Paragraph::new(picker.error.as_str())
-                .fg(ERROR)
-                .wrap(Wrap { trim: true }),
+            Paragraph::new(message).fg(color).wrap(Wrap { trim: true }),
             list,
         );
     } else if items.is_empty() {

@@ -6,6 +6,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::{
+    access::AccessError,
     config::{Forward, Kind},
     kube::{Choice, Kubectl, Query},
 };
@@ -236,7 +237,7 @@ impl Editor {
         self.task.is_some()
     }
 
-    pub async fn receive(&mut self) {
+    pub async fn receive(&mut self) -> Option<AccessError> {
         let Some(task) = self.task.as_mut() else {
             return pending().await;
         };
@@ -251,7 +252,11 @@ impl Editor {
                 self.field
             };
             picker.populate(result, self.inputs[field as usize].text.trim());
-            return;
+            return picker
+                .error
+                .as_ref()?
+                .downcast_ref::<AccessError>()
+                .cloned();
         }
         match result {
             Ok(choices) => {
@@ -264,6 +269,7 @@ impl Editor {
         if let Some((kube, query)) = self.picker.as_mut().and_then(|p| p.deferred.take()) {
             self.start_lookup(kube, query);
         }
+        None
     }
 
     fn clear_dependents(&mut self, field: Field) {
@@ -384,7 +390,7 @@ pub struct Picker {
     pub target_kind: Option<Kind>,
     pub filter: Input,
     pub selected: usize,
-    pub error: String,
+    pub error: Option<anyhow::Error>,
     choices: Vec<Choice>,
     deferred: Option<(Kubectl, Query)>,
 }
@@ -398,7 +404,7 @@ impl Picker {
                 }
                 self.choices = choices;
             }
-            Err(e) => self.error = format!("{e:#}"),
+            Err(e) => self.error = Some(e),
         }
     }
 

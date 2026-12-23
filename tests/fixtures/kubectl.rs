@@ -24,11 +24,36 @@ fn main() {
             match args[0].as_str() {
                 "--context=team/dev" => println!("namespace/backend\nnamespace/frontend"),
                 "--context=staging" => println!("namespace/ops\nnamespace/qa"),
+                "--context=limited" => {
+                    eprintln!(
+                        "Error from server (Forbidden): namespaces is forbidden: User \"test-user\" cannot list resource \"namespaces\" at the cluster scope"
+                    );
+                    exit(1);
+                }
                 _ => panic!("unexpected context"),
             }
             return;
         }
         assert_eq!(args[3], "get");
+        if args[0] == "--context=limited" {
+            assert_eq!(args[2], "--namespace=private");
+            assert_eq!(args[4], "service");
+            if args[5] == "-o" {
+                println!("service/api\nservice/expired");
+            } else {
+                match args[5].as_str() {
+                    "api" => eprintln!(
+                        "Error from server (Forbidden): services \"api\" is forbidden: User \"test-user\" cannot get resource \"services\""
+                    ),
+                    "expired" => {
+                        eprintln!("error: You must be logged in to the server (Unauthorized)")
+                    }
+                    _ => panic!("unexpected service"),
+                }
+                exit(1);
+            }
+            return;
+        }
         if args[0] == "--context=staging" {
             assert_eq!(args[2], "--namespace=qa");
             let output = match (args[4].as_str(), args[5].as_str()) {
@@ -63,7 +88,9 @@ fn main() {
     assert_eq!(args[3], "--address=127.0.0.1");
     let (local, remote) = args[5].split_once(':').unwrap();
     if args[4] == "service/denied" {
-        eprintln!("Forbidden: no access");
+        eprintln!(
+            "Error from server (Forbidden): pods \"api\" is forbidden: User \"test-user\" cannot create resource \"pods/portforward\""
+        );
         exit(1);
     }
     let listener = TcpListener::bind(format!("127.0.0.1:{local}")).unwrap();

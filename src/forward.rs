@@ -13,6 +13,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    access::AccessError,
     config::Forward,
     kube::{Kubectl, clean},
 };
@@ -52,22 +53,26 @@ struct Worker {
     task: JoinHandle<()>,
 }
 
+fn append_log(logs: &mut VecDeque<String>, message: &str) {
+    if logs.len() >= LOG_LIMIT {
+        logs.pop_front();
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    logs.push_back(format!(
+        "{:02}:{:02}:{:02}  {}",
+        secs / 3600 % 24,
+        secs / 60 % 60,
+        secs % 60,
+        clean(message)
+    ));
+}
+
 impl Session {
     fn log(&mut self, message: &str) {
-        if self.logs.len() >= LOG_LIMIT {
-            self.logs.pop_front();
-        }
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.logs.push_back(format!(
-            "{:02}:{:02}:{:02}  {}",
-            secs / 3600 % 24,
-            secs / 60 % 60,
-            secs % 60,
-            clean(message)
-        ));
+        append_log(&mut self.logs, message);
     }
 
     fn stop(&mut self) {
@@ -84,6 +89,7 @@ impl Session {
 enum Update {
     State(Status),
     Log(String),
+    Access(AccessError),
     Finished(Option<String>),
 }
 
@@ -91,6 +97,7 @@ type Sender = mpsc::Sender<(Uuid, Update)>;
 
 pub struct Manager {
     kube: Kubectl,
+    pub access_log: VecDeque<String>,
     sessions: HashMap<Uuid, Session>,
     tx: Sender,
     rx: mpsc::Receiver<(Uuid, Update)>,
@@ -101,10 +108,15 @@ impl Manager {
         let (tx, rx) = mpsc::channel(512);
         Self {
             kube,
+            access_log: VecDeque::new(),
             sessions: HashMap::new(),
             tx,
             rx,
         }
+    }
+
+    pub fn record_access(&mut self, issue: &AccessError) {
+        append_log(&mut self.access_log, &issue.to_string());
     }
 
     pub fn session(&self, id: Uuid) -> Option<&Session> {
@@ -197,6 +209,10 @@ impl Manager {
         let session = self.sessions.get_mut(&id).expect("active session");
         match update {
             Update::Log(line) => session.log(&line),
+            Update::Access(issue) => {
+                session.log(&issue.to_string());
+                self.record_access(&issue);
+            }
             Update::State(status) => {
                 if session.status != Status::Stopping {
                     session.status = status;
@@ -358,15 +374,16 @@ impl Attempt {
                 let _ = tx.send((f.id, Update::State(Status::Running))).await;
             }
             if stderr {
+                if let Some(issue) = AccessError::forward(f, &line) {
+                    self.permanent = true;
+                    last_error = Some(issue.to_string());
+                    let _ = tx.send((f.id, Update::Access(issue))).await;
+                    continue;
+                }
                 let lower = line.to_lowercase();
-                self.permanent |= [
-                    "forbidden",
-                    "unauthorized",
-                    "address already in use",
-                    "unable to listen on port",
-                ]
-                .iter()
-                .any(|s| lower.contains(s));
+                self.permanent |= ["address already in use", "unable to listen on port"]
+                    .iter()
+                    .any(|s| lower.contains(s));
                 last_error = Some(line.clone());
             }
             let _ = tx.send((f.id, Update::Log(line))).await;

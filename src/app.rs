@@ -5,6 +5,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use uuid::Uuid;
 
 use crate::{
+    access::AccessError,
     config::{Config, Forward, Profile},
     editor::{Action, Editor, Field},
     forward::Manager,
@@ -28,10 +29,11 @@ pub enum Dialog {
     Delete(String),
     Help,
     Logs(usize),
+    AccessLogs(usize),
 }
 
 impl Dialog {
-    pub async fn lookup(&mut self) {
+    async fn lookup(&mut self) -> Option<AccessError> {
         if let Self::Edit(editor) = self {
             return editor.receive().await;
         }
@@ -52,6 +54,17 @@ pub struct App {
 }
 
 impl App {
+    pub async fn next(&mut self) {
+        tokio::select! {
+            _ = self.manager.next() => self.manager.drain_ready(),
+            issue = self.dialog.lookup() => {
+                if let Some(issue) = issue {
+                    self.manager.record_access(&issue);
+                }
+            }
+        }
+    }
+
     pub fn open(path: PathBuf, kube: Kubectl) -> Result<Self> {
         let config =
             Config::load(&path).with_context(|| format!("Cannot load {}", path.display()))?;
@@ -235,8 +248,8 @@ impl App {
         use KeyCode::*;
         match &mut self.dialog {
             Dialog::Help => self.dialog = Dialog::Main,
-            Dialog::Logs(offset) => match key.code {
-                Esc | Char('l' | 'q') => self.dialog = Dialog::Main,
+            Dialog::Logs(offset) | Dialog::AccessLogs(offset) => match key.code {
+                Esc | Char('l' | 'q' | 'w') => self.dialog = Dialog::Main,
                 Up | Char('k') => *offset = offset.saturating_add(1),
                 Down | Char('j') => *offset = offset.saturating_sub(1),
                 PageUp => *offset = offset.saturating_add(10),
@@ -261,6 +274,7 @@ impl App {
                 Char('q') => return Ok(true),
                 Char('?') => self.dialog = Dialog::Help,
                 Char('l') => self.dialog = Dialog::Logs(0),
+                Char('w') => self.dialog = Dialog::AccessLogs(0),
                 Char('a') => self.edit(false)?,
                 Char('e') => self.edit(true)?,
                 Char('d') => self.confirm_delete()?,

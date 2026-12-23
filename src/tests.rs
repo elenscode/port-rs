@@ -114,7 +114,7 @@ async fn select_item(app: &mut App, search: &str) {
     type_keys(app, search);
     timeout(Duration::from_secs(5), async {
         while editor(app).loading() {
-            app.dialog.lookup().await;
+            app.next().await;
         }
     })
     .await
@@ -135,11 +135,11 @@ async fn kubectl_defaults_and_scoped_selection() {
     let path = dir.path().join("config.toml");
     let mut app = App::open(path.clone(), compile_fixture(dir.path())).unwrap();
     type_keys(&mut app, "aAPI\t");
-    app.dialog.lookup().await;
+    app.next().await;
     assert_eq!(editor(&app).value(Field::Context), "staging");
     assert_eq!(editor(&app).value(Field::Namespace), "ops");
     key(&mut app, KeyCode::F(2));
-    app.dialog.lookup().await;
+    app.next().await;
     let screen = render(&mut app, 80, 24);
     assert!(screen.contains("* staging  (ops)"), "{screen}");
     type_keys(&mut app, "\x1b\t");
@@ -180,19 +180,19 @@ async fn browse_pods_and_choose_declared_tcp_port() {
     choose(&mut app, "qa").await;
     key(&mut app, KeyCode::Tab);
     key(&mut app, KeyCode::F(2));
-    app.dialog.lookup().await;
+    app.next().await;
     let screen = render(&mut app, 80, 24);
     assert!(screen.contains("Find Services") && screen.contains("worker"));
     assert!(screen.contains("staging · qa"), "{screen}");
     key(&mut app, KeyCode::Tab);
-    app.dialog.lookup().await;
+    app.next().await;
     let screen = render(&mut app, 40, 13);
     assert!(
         screen.contains("Find Pods") && screen.contains("worker-0"),
         "{screen}"
     );
     select_item(&mut app, "worker").await;
-    app.dialog.lookup().await;
+    app.next().await;
     let screen = render(&mut app, 80, 24);
     assert!(screen.contains("TCP ports · pod/worker-0"), "{screen}");
     assert_eq!(screen.matches("8080").count(), 1);
@@ -215,7 +215,7 @@ async fn browse_pods_and_choose_declared_tcp_port() {
     key(&mut app, KeyCode::F(2));
     select_item(&mut app, "no-ports").await;
     assert_eq!(editor(&app).value(Field::Remote), "");
-    app.dialog.lookup().await;
+    app.next().await;
     assert!(render(&mut app, 40, 13).contains("No TCP ports declared"));
     type_keys(&mut app, "\x1b7654");
     assert_eq!(editor(&app).value(Field::Remote), "7654");
@@ -229,6 +229,50 @@ async fn browse_pods_and_choose_declared_tcp_port() {
 }
 
 #[tokio::test]
+async fn access_log_survives_picker_and_unsaved_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::open(dir.path().join("config.toml"), compile_fixture(dir.path())).unwrap();
+    type_keys(&mut app, "aTest\tlimited\t");
+    key(&mut app, KeyCode::F(2));
+    app.next().await;
+    let screen = render(&mut app, 80, 24);
+    assert!(
+        screen.contains("[WARN] Forbidden") && screen.contains("list namespaces"),
+        "{screen}"
+    );
+    assert!(screen.contains("limited (cluster)") && !screen.contains("test-user"));
+
+    // Listing namespaces can be forbidden even when listing a namespace's services works.
+    type_keys(&mut app, "\x1bprivate\t\t");
+    key(&mut app, KeyCode::F(2));
+    select_item(&mut app, "api").await;
+    app.next().await;
+    let screen = render(&mut app, 80, 24);
+    assert!(screen.contains("get service/api") && screen.contains("limited / private"));
+    assert!(screen.contains("Esc to enter manually"));
+    type_keys(&mut app, "\x1b");
+    key(&mut app, KeyCode::BackTab);
+    key(&mut app, KeyCode::F(2));
+    select_item(&mut app, "expired").await;
+    app.next().await;
+    let screen = render(&mut app, 80, 24);
+    assert!(screen.contains("[ERROR] Unauthorized") && screen.contains("sign in again"));
+    type_keys(&mut app, "\x1b\x1b");
+    assert!(app.selected().is_none());
+    assert!(render(&mut app, 40, 13).contains("w Access 3"));
+    key(&mut app, KeyCode::Char('w'));
+    let screen = render(&mut app, 90, 24);
+    assert!(screen.contains("Access log") && screen.contains("list namespaces"));
+    assert!(screen.contains("get service/api") && screen.contains("get service/expired"));
+    assert!(!screen.contains("test-user"));
+    assert_eq!(app.manager.access_log.len(), 3);
+    key(&mut app, KeyCode::Esc);
+    assert!(matches!(app.dialog, Dialog::Main));
+    let reopened = App::open(app.path.clone(), Kubectl::default()).unwrap();
+    assert!(reopened.manager.access_log.is_empty());
+}
+
+#[tokio::test]
 async fn manual_entry_without_kubectl() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::open(
@@ -237,8 +281,9 @@ async fn manual_entry_without_kubectl() {
     )
     .unwrap();
     type_keys(&mut app, "a");
-    app.dialog.lookup().await;
+    app.next().await;
     assert!(editor(&app).error.contains("Cannot run kubectl"));
+    assert!(app.manager.access_log.is_empty());
     type_keys(&mut app, "api\tmanual\tbackend\t\tapi\t80\t8080\n");
     assert_eq!(app.selected().unwrap().context, "manual");
 }
@@ -288,13 +333,15 @@ async fn discovery_profile_lifecycle_and_retries() {
     choose(&mut app, "back").await;
     type_keys(&mut app, "\t \t");
     key(&mut app, KeyCode::F(2));
-    app.dialog.lookup().await;
-    assert!(render(&mut app, 80, 24).contains("Forbidden"));
+    app.next().await;
+    let screen = render(&mut app, 80, 24);
+    assert!(screen.contains("[WARN] Forbidden") && screen.contains("list pods"));
+    assert!(app.manager.access_log[0].contains("team/dev / backend"));
     type_keys(&mut app, "\t");
     select_item(&mut app, "api").await;
     assert_eq!(editor(&app).kind, Kind::Service);
     assert_eq!(editor(&app).field, Field::Remote);
-    app.dialog.lookup().await;
+    app.next().await;
     let screen = render(&mut app, 80, 24);
     assert!(screen.contains("TCP ports · service/api"), "{screen}");
     assert!(screen.contains("80 (http)") && screen.contains("443 (https)"));
@@ -329,6 +376,11 @@ async fn discovery_profile_lifecycle_and_retries() {
     type_keys(&mut app, "ss");
     until(&mut app.manager, f.id, Status::Running).await;
     until(&mut app.manager, denied.id, Status::Failed).await;
+    assert_eq!(app.manager.access_log.len(), 1);
+    let issue = &app.manager.access_log[0];
+    assert!(issue.contains("[ERROR] Forbidden") && issue.contains("port-forward service/denied"));
+    assert!(issue.contains("dev cluster / backend") && issue.contains("pods/portforward"));
+    assert!(!issue.contains("test-user"));
     assert_eq!(
         app.manager
             .session(denied.id)
