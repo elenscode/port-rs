@@ -1,3 +1,4 @@
+mod access;
 mod app;
 mod config;
 mod editor;
@@ -74,8 +75,7 @@ async fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<(
                 if ui::too_small(screen) && !app::is_quit(&event) { continue; }
                 if app.event(event) { break; }
             }
-            _ = app.manager.next() => app.manager.drain_ready(),
-            _ = app.dialog.lookup() => {}
+            _ = app.next() => {}
             signal = &mut signals => return signal,
         }
     }
