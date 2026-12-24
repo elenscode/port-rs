@@ -37,6 +37,12 @@ pub struct Forward {
     pub target: String,
     pub local_port: u16,
     pub remote_port: u16,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u8,
+}
+
+pub fn default_max_retries() -> u8 {
+    3
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,12 +195,33 @@ pub fn sample() -> Forward {
         target: "api".into(),
         local_port: 8080,
         remote_port: 80,
+        max_retries: default_max_retries(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_forwards_get_restart_defaults_and_invalid_limits_are_rejected() {
+        let legacy = r#"
+id = "91fb7480-1fde-47a5-b0c1-5ada2210dedd"
+name = "api"
+context = "dev"
+namespace = "backend"
+kind = "service"
+target = "api"
+local_port = 8080
+remote_port = 80
+"#;
+        let f: Forward = toml::from_str(legacy).unwrap();
+        assert_eq!(f.max_retries, 3);
+        for invalid in ["-1", "256", "1.5"] {
+            let text = format!("{legacy}max_retries = {invalid}");
+            assert!(toml::from_str::<Forward>(&text).is_err());
+        }
+    }
 
     #[test]
     fn round_trip_and_protect_previous_config() {

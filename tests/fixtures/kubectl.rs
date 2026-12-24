@@ -17,6 +17,36 @@ fn main() {
         println!("staging\nteam/dev\tfrontend\nstaging\tops");
         return;
     }
+    if args.get(3).is_some_and(|s| s == "auth") {
+        assert_eq!(args[2], "--request-timeout=5s");
+        assert_eq!(args[4], "can-i");
+        let check = match args[5..].join(" ").as_str() {
+            "list services" => 0,
+            "list pods" => 1,
+            "create pods --subresource=portforward" => 2,
+            _ => panic!("unexpected permission check"),
+        };
+        let answers = match (args[0].as_str(), args[1].as_str()) {
+            ("--context=staging", "--namespace=ops") => ["yes", "no", "error"],
+            ("--context=staging", "--namespace=qa") => ["no", "yes", "yes"],
+            ("--context=team/dev", "--namespace=qa") => ["yes", "yes", "no"],
+            ("--context=team/dev", "--namespace=backend") => ["yes", "no", "yes"],
+            ("--context=limited", "--namespace=private") => ["yes", "error", "no"],
+            _ => panic!("unexpected scope"),
+        };
+        match answers[check] {
+            "yes" => println!("yes"),
+            "no" => {
+                println!("no - denied by policy");
+                exit(1);
+            }
+            _ => {
+                eprintln!("Error from server (Forbidden): cannot create selfsubjectaccessreviews");
+                exit(1);
+            }
+        }
+        return;
+    }
     if args.iter().any(|s| s == "get") {
         assert_eq!(args[1], "--request-timeout=10s");
         if args[2] == "get" {
@@ -87,6 +117,10 @@ fn main() {
     assert_eq!(args[2], "port-forward");
     assert_eq!(args[3], "--address=127.0.0.1");
     let (local, remote) = args[5].split_once(':').unwrap();
+    if args[4] == "service/offline" {
+        eprintln!("Unable to connect to the server: connection reset by peer");
+        exit(1);
+    }
     if args[4] == "service/denied" {
         eprintln!(
             "Error from server (Forbidden): pods \"api\" is forbidden: User \"test-user\" cannot create resource \"pods/portforward\""

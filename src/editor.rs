@@ -1,4 +1,4 @@
-use std::future::pending;
+use std::{collections::HashMap, future::pending, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use crate::{
     access::AccessError,
-    config::{Forward, Kind},
-    kube::{Choice, Kubectl, Query},
+    config::{Forward, Kind, default_max_retries, validate_resource},
+    kube::{Choice, Kubectl, Permissions, Query},
 };
 
 #[derive(Default)]
@@ -75,11 +75,14 @@ pub enum Field {
     Target,
     Remote,
     Local,
+    MaxRetries,
 }
 
 use Field::*;
 
-const FIELDS: [Field; 7] = [Name, Context, Namespace, Type, Target, Remote, Local];
+const FIELDS: [Field; 8] = [
+    Name, Context, Namespace, Type, Target, Remote, Local, MaxRetries,
+];
 
 impl Field {
     pub fn label(self) -> &'static str {
@@ -91,6 +94,7 @@ impl Field {
             Target => "Target",
             Remote => "Remote port",
             Local => "Local port",
+            MaxRetries => "Max retries",
         }
     }
 
@@ -106,9 +110,60 @@ pub struct Editor {
     pub kind: Kind,
     pub picker: Option<Picker>,
     pub error: String,
-    inputs: [Input; 7],
+    inputs: [Input; FIELDS.len()],
     task: Option<JoinHandle<Result<Vec<Choice>>>>,
     inherited_namespace: bool,
+    checks: NamespaceChecks,
+}
+
+// The cache belongs to one editor and is discarded when the context changes.
+#[derive(Default)]
+struct NamespaceChecks {
+    confirmed: bool,
+    results: HashMap<String, Permissions>,
+    pending: Option<(String, JoinHandle<Permissions>)>,
+}
+
+impl NamespaceChecks {
+    fn cancel(&mut self) {
+        if let Some((_, task)) = self.pending.take() {
+            task.abort();
+        }
+    }
+
+    fn request(&mut self, kube: &Kubectl, context: &str, namespace: Option<&str>) {
+        if self.pending.as_ref().map(|(ns, _)| ns.as_str()) == namespace {
+            return;
+        }
+        self.cancel();
+        let Some(ns) = namespace.filter(|ns| !self.results.contains_key(*ns)) else {
+            return;
+        };
+        let kube = kube.clone();
+        let context = context.to_owned();
+        let namespace = ns.to_owned();
+        let task = tokio::spawn(async move {
+            // Let the cursor settle before running three kubectl processes.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            kube.permissions(&context, &namespace).await
+        });
+        self.pending = Some((ns.to_owned(), task));
+    }
+
+    async fn receive(&mut self) {
+        let Some((ns, task)) = &mut self.pending else {
+            return pending().await;
+        };
+        let permissions = task.await.unwrap_or_default();
+        self.results.insert(ns.clone(), permissions);
+        self.pending = None;
+    }
+}
+
+impl Drop for NamespaceChecks {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 pub enum Action {
@@ -133,18 +188,17 @@ impl Editor {
     }
 
     pub fn forward(f: Option<&Forward>) -> Self {
-        let mut inputs: [Input; 7] = Default::default();
+        let mut inputs: [Input; FIELDS.len()] = Default::default();
         if let Some(f) = f {
-            inputs = [
-                Input::new(&f.name),
-                Input::new(&f.context),
-                Input::new(&f.namespace),
-                Input::default(),
-                Input::new(&f.target),
-                Input::new(f.remote_port.to_string()),
-                Input::new(f.local_port.to_string()),
-            ];
+            inputs[Name as usize] = Input::new(&f.name);
+            inputs[Context as usize] = Input::new(&f.context);
+            inputs[Namespace as usize] = Input::new(&f.namespace);
+            inputs[Target as usize] = Input::new(&f.target);
+            inputs[Remote as usize] = Input::new(f.remote_port.to_string());
+            inputs[Local as usize] = Input::new(f.local_port.to_string());
         }
+        let max_retries = f.map_or_else(default_max_retries, |f| f.max_retries);
+        inputs[MaxRetries as usize] = Input::new(max_retries.to_string());
         Self {
             editing: f.is_some(),
             profile: false,
@@ -155,6 +209,7 @@ impl Editor {
             inputs,
             task: None,
             inherited_namespace: false,
+            checks: NamespaceChecks::default(),
         }
     }
 
@@ -191,6 +246,11 @@ impl Editor {
             target: self.value(Target).into(),
             remote_port: port(Remote)?,
             local_port: port(Local)?,
+            max_retries: self
+                .value(MaxRetries)
+                .parse()
+                .ok()
+                .context("Max retries must be 0-255")?,
         })
     }
 
@@ -237,11 +297,46 @@ impl Editor {
         self.task.is_some()
     }
 
-    pub async fn receive(&mut self) -> Option<AccessError> {
-        let Some(task) = self.task.as_mut() else {
-            return pending().await;
+    pub fn permission_namespace(&self) -> Option<&str> {
+        if self.value(Context).is_empty() {
+            return None;
+        }
+        let ns = if self.field == Namespace
+            && let Some(picker) = &self.picker
+        {
+            picker.selected_choice()?.value.as_str()
+        } else if self.checks.confirmed {
+            self.value(Namespace)
+        } else {
+            return None;
         };
-        let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+        validate_resource("Namespace", ns, false).ok().map(|_| ns)
+    }
+
+    pub fn permissions(&self) -> Option<Permissions> {
+        self.checks
+            .results
+            .get(self.permission_namespace()?)
+            .copied()
+    }
+
+    pub async fn receive(&mut self, kube: &Kubectl) -> Option<AccessError> {
+        let ns = self.permission_namespace().map(str::to_owned);
+        self.checks.request(
+            kube,
+            self.inputs[Context as usize].text.trim(),
+            ns.as_deref(),
+        );
+        let result = tokio::select! {
+            _ = self.checks.receive() => return None,
+            result = async {
+                match &mut self.task {
+                    Some(task) => task.await,
+                    None => pending().await,
+                }
+            } => result,
+        };
+        let result = result.map_err(anyhow::Error::from).and_then(|r| r);
         self.task = None;
         if let Some(picker) = &mut self.picker
             && picker.deferred.is_none()
@@ -273,6 +368,9 @@ impl Editor {
     }
 
     fn clear_dependents(&mut self, field: Field) {
+        if field == Context {
+            self.checks = NamespaceChecks::default();
+        }
         if matches!(field, Context | Namespace | Type) {
             self.inputs[Target as usize] = Input::default();
         }
@@ -303,6 +401,7 @@ impl Editor {
         self.clear_dependents(self.field);
         if matches!(self.field, Context | Namespace) {
             self.cancel_lookup();
+            self.checks.confirmed = false;
             if self.field == Context && self.inherited_namespace {
                 self.inputs[Namespace as usize] = Input::default();
             }
@@ -334,12 +433,15 @@ impl Editor {
                 return;
             }
             (Enter, kind) => {
-                if let Some(choice) = picker.filtered().get(picker.selected) {
+                if let Some(choice) = picker.selected_choice() {
                     let field = if kind.is_some() { Target } else { self.field };
                     if self.value(field) != choice.value || kind.is_some_and(|k| k != self.kind) {
                         self.clear_dependents(field);
                     }
                     self.apply_choice(field, choice);
+                    if field == Namespace {
+                        self.checks.confirmed = true;
+                    }
                     if let Some(kind) = kind {
                         self.kind = kind;
                         self.field = Remote;
@@ -356,6 +458,14 @@ impl Editor {
     pub fn key(&mut self, key: KeyEvent, kube: &Kubectl) -> Action {
         use KeyCode::*;
         self.error.clear();
+        if key.code == F(5) && !self.profile && (self.field == Namespace || self.checks.confirmed) {
+            self.checks.confirmed = true;
+            if let Some(ns) = self.permission_namespace().map(str::to_owned) {
+                self.checks.cancel();
+                self.checks.results.remove(&ns);
+            }
+            return Action::Stay;
+        }
         if let Some(picker) = self.picker.take() {
             self.picker_key(picker, key, kube);
             return Action::Stay;
@@ -365,8 +475,18 @@ impl Editor {
         match key.code {
             Esc => return Action::Cancel,
             Enter => return Action::Save,
-            Tab | Down => self.field = FIELDS[(index + 1) % len],
-            BackTab | Up => self.field = FIELDS[(index + len - 1) % len],
+            Tab | Down | BackTab | Up => {
+                let step = if matches!(key.code, Tab | Down) {
+                    1
+                } else {
+                    len - 1
+                };
+                let next = FIELDS[(index + step) % len];
+                if self.field == Namespace || next == Namespace {
+                    self.checks.confirmed = true;
+                }
+                self.field = next;
+            }
             F(2) => self.lookup(kube.clone()),
             Char(' ') | Left | Right if self.field == Type => {
                 self.kind = self.kind.other();
@@ -408,19 +528,28 @@ impl Picker {
         }
     }
 
-    pub fn filtered(&self) -> Vec<&Choice> {
+    pub fn filtered(&self) -> impl Iterator<Item = &Choice> {
         let query = self.filter.text.to_lowercase();
         self.choices
             .iter()
-            .filter(|c| c.label.to_lowercase().contains(&query))
-            .collect()
+            .filter(move |c| query.is_empty() || c.label.to_lowercase().contains(&query))
+    }
+
+    fn selected_choice(&self) -> Option<&Choice> {
+        if self.filter.text.is_empty() {
+            self.choices.get(self.selected)
+        } else {
+            self.filtered().nth(self.selected)
+        }
     }
 
     fn key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => {
-                self.selected = (self.selected + 1).min(self.filtered().len().saturating_sub(1))
+                if self.filtered().nth(self.selected + 1).is_some() {
+                    self.selected += 1;
+                }
             }
             _ => {
                 self.filter.key(key);

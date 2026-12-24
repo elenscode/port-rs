@@ -18,6 +18,7 @@ use crate::{
     config::Kind,
     editor::{Editor, Field, Input, Picker},
     forward::Status,
+    kube::Permission,
 };
 
 const ACCENT: Color = Color::LightCyan;
@@ -47,12 +48,13 @@ fn popup(frame: &mut Frame, title: &str, width: u16, height: u16) -> Rect {
     inner
 }
 
-fn badge(status: Status) -> Span<'static> {
+fn badge(status: Status, max_retries: u8) -> Span<'static> {
     match status {
         Status::Stopped => "○ Stopped".fg(MUTED),
         Status::Starting => "◌ Starting".yellow(),
         Status::Running => "● Running".light_green(),
-        Status::Retrying(n) => format!("↻ Retry {n}/3").yellow(),
+        Status::Retrying(n) if max_retries > 9 => format!("↻ {n}/{max_retries}").yellow(),
+        Status::Retrying(n) => format!("↻ Retry {n}/{max_retries}").yellow(),
         Status::Failed => "× Failed".fg(ERROR),
         Status::Stopping => "◌ Stopping".yellow(),
     }
@@ -236,7 +238,7 @@ fn forwards(frame: &mut Frame, app: &App, area: Rect) {
             cells.push(Span::raw(format!("{kind}/{}", f.target)));
         }
         cells.push(Span::raw(format!("{}:{}", f.local_port, f.remote_port)));
-        cells.push(badge(app.manager.status(f.id)));
+        cells.push(badge(app.manager.status(f.id), f.max_retries));
         Row::new(cells)
     });
     let table = Table::new(rows, columns)
@@ -348,8 +350,29 @@ fn log_panel(
 fn help(frame: &mut Frame, app: &App) {
     let inner = popup(frame, "Keyboard · any key to return", 72, 16);
     frame.render_widget(Paragraph::new(format!(
-        "Tab         Switch profiles / forwards\n↑ ↓ or j k  Select a row\na e d       Add, edit, delete focused row\nSpace / r   Toggle / restart forward\ns / x       Start / stop profile\nl / w       Forward logs / access warnings and errors\nq / Ctrl+C  Stop all and quit\n\nFORM   Tab / Shift+Tab move   F2 browse\n       Space toggle Service / Pod\n       Ctrl+U clear   Enter save\n       Esc cancel\n\nConfig  {}", app.path.display()
+        "Tab         Switch profiles / forwards\n↑ ↓ or j k  Select a row\na e d       Add, edit, delete focused row\nSpace / r   Toggle / restart forward\ns / x       Start / stop profile\nl / w       Forward logs / access warnings and errors\nq / Ctrl+C  Stop all and quit\n\nFORM   Tab / Shift+Tab move   F2 browse   F5 recheck permissions\n       Space toggle Service / Pod\n       Ctrl+U clear   Enter save\n       Esc cancel\n\nConfig  {}", app.path.display()
     )).wrap(Wrap { trim:false }), inner);
+}
+
+fn permission_line(editor: &Editor, width: u16) -> Line<'static> {
+    let Some(result) = editor.permissions() else {
+        return Line::from("Checking permissions…").fg(MUTED);
+    };
+    let compact = width < 59;
+    let badge = |permission| match permission {
+        Permission::Allowed => if compact { "Yes" } else { "Allowed" }.light_green(),
+        Permission::Denied => if compact { "No" } else { "Denied" }.light_red(),
+        Permission::Unknown => if compact { "?" } else { "Unknown" }.yellow(),
+    };
+    Line::from(vec![
+        if compact { "Svc " } else { "Services " }.into(),
+        badge(result.services),
+        if compact { "  Pod " } else { "  Pods " }.into(),
+        badge(result.pods),
+        if compact { "  Fwd " } else { "  Forward " }.into(),
+        badge(result.port_forward),
+        if compact { "  F5" } else { "  F5 Recheck" }.fg(ACCENT),
+    ])
 }
 
 fn form(frame: &mut Frame, editor: &Editor) {
@@ -359,7 +382,7 @@ fn form(frame: &mut Frame, editor: &Editor) {
         frame,
         &format!("{action} {subject}"),
         70,
-        if editor.profile { 8 } else { 17 },
+        if editor.profile { 8 } else { 18 },
     );
     let rows = editor.fields().len() as u16;
     let [fields, extra, help] = Layout::vertical([Length(rows), Min(1), Length(2)]).areas(inner);
@@ -392,6 +415,16 @@ fn form(frame: &mut Frame, editor: &Editor) {
             frame.render_widget(Line::from(" F2").fg(color), hint);
         }
     }
+    let extra = if editor.picker.is_none()
+        && editor.permission_namespace().is_some()
+        && (editor.error.is_empty() || extra.height > 1)
+    {
+        let [permissions, rest] = Layout::vertical([Length(1), Min(0)]).areas(extra);
+        frame.render_widget(permission_line(editor, permissions.width), permissions);
+        rest
+    } else {
+        extra
+    };
     if !editor.error.is_empty() {
         frame.render_widget(
             Paragraph::new(editor.error.as_str())
@@ -401,7 +434,7 @@ fn form(frame: &mut Frame, editor: &Editor) {
         );
     } else if editor.loading() && editor.picker.is_none() {
         frame.render_widget(Line::from("Reading kubectl context…").fg(MUTED), extra);
-    } else if !editor.profile {
+    } else if !editor.profile && extra.height > 0 {
         let preview = format!(
             "127.0.0.1:{} → {}/{}:{}",
             editor.value(Field::Local),
@@ -424,6 +457,10 @@ fn form(frame: &mut Frame, editor: &Editor) {
         "F2 Browse Services / Pods   Tab Next\nEnter Save   Esc Cancel"
     } else if editor.field == Field::Remote {
         "F2 Browse TCP ports   Tab Next\nEnter Save   Esc Cancel"
+    } else if editor.field == Field::MaxRetries {
+        "0-255 (0 = no retry)   Ctrl+U Clear\nEnter Save   Esc Cancel"
+    } else if editor.field == Field::Local {
+        "Tab Max retries   Ctrl+U Clear\nEnter Save   Esc Cancel"
     } else {
         "F2 Browse   Tab Next   Ctrl+U Clear\nEnter Save   Esc Cancel"
     };
@@ -467,8 +504,19 @@ fn choices(frame: &mut Frame, editor: &Editor, picker: &Picker) {
     };
     let inner = popup(frame, &title, 64, 16);
     let scoped = picker.target_kind.is_some() || editor.field == Field::Remote;
-    let [scope, filter, list, help] =
-        Layout::vertical([Length(u16::from(scoped)), Length(1), Min(1), Length(1)]).areas(inner);
+    let show_permissions =
+        editor.permission_namespace().is_some() && (scoped || editor.field == Field::Namespace);
+    let [scope, filter, list, permissions, help] = Layout::vertical([
+        Length(u16::from(scoped)),
+        Length(1),
+        Min(1),
+        Length(u16::from(show_permissions)),
+        Length(1),
+    ])
+    .areas(inner);
+    if show_permissions {
+        frame.render_widget(permission_line(editor, permissions.width), permissions);
+    }
     if scoped {
         frame.render_widget(
             Line::from(format!(
@@ -482,7 +530,7 @@ fn choices(frame: &mut Frame, editor: &Editor, picker: &Picker) {
     }
     let cursor = input_line(frame, &picker.filter, filter, true);
     frame.set_cursor_position(cursor);
-    let items = picker.filtered();
+    let mut items = picker.filtered().peekable();
     if editor.loading() {
         frame.render_widget(Paragraph::new("Loading…").fg(MUTED), list);
     } else if let Some(error) = &picker.error {
@@ -500,7 +548,7 @@ fn choices(frame: &mut Frame, editor: &Editor, picker: &Picker) {
             Paragraph::new(message).fg(color).wrap(Wrap { trim: true }),
             list,
         );
-    } else if items.is_empty() {
+    } else if items.peek().is_none() {
         let message = if editor.field == Field::Remote && picker.filter.text.is_empty() {
             "No TCP ports declared. Press Esc to enter a port manually."
         } else {
@@ -508,7 +556,7 @@ fn choices(frame: &mut Frame, editor: &Editor, picker: &Picker) {
         };
         frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: true }), list);
     } else {
-        let widget = List::new(items.iter().map(|c| c.label.as_str()))
+        let widget = List::new(items.map(|c| c.label.as_str()))
             .highlight_symbol("▸ ")
             .highlight_style(Style::new().bg(SELECTED));
         frame.render_stateful_widget(

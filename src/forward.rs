@@ -19,7 +19,7 @@ use crate::{
 };
 
 const LOG_LIMIT: usize = 200;
-const BACKOFF: [u64; 3] = [1, 2, 4];
+const MAX_BACKOFF_SECS: u64 = 30;
 const STABLE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,7 +28,7 @@ pub enum Status {
     Stopped,
     Starting,
     Running,
-    Retrying(usize),
+    Retrying(u8),
     Failed,
     Stopping,
 }
@@ -271,13 +271,21 @@ struct Attempt {
     permanent: bool,
 }
 
-#[derive(Default)]
 struct Retries {
     connected: bool,
-    count: usize,
+    count: u8,
+    max: u8,
 }
 
 impl Retries {
+    fn new(max: u8) -> Self {
+        Self {
+            connected: false,
+            count: 0,
+            max,
+        }
+    }
+
     fn next_delay(&mut self, attempt: &Attempt, error: &Failure) -> Option<u64> {
         if let Some(since) = attempt.ready {
             self.connected = true;
@@ -288,14 +296,17 @@ impl Retries {
         if !self.connected || attempt.permanent || matches!(error, Failure::Launch(_)) {
             return None;
         }
-        let delay = *BACKOFF.get(self.count)?;
+        if self.count >= self.max {
+            return None;
+        }
+        let delay = 2u64.saturating_pow(self.count.into()).min(MAX_BACKOFF_SECS);
         self.count += 1;
         Some(delay)
     }
 }
 
 async fn supervise(kube: Kubectl, f: Forward, tx: Sender, mut stop: oneshot::Receiver<()>) {
-    let mut retries = Retries::default();
+    let mut retries = Retries::new(f.max_retries);
     let error = loop {
         let mut attempt = Attempt {
             ready: None,
@@ -307,7 +318,10 @@ async fn supervise(kube: Kubectl, f: Forward, tx: Sender, mut stop: oneshot::Rec
         let Some(delay) = retries.next_delay(&attempt, &error) else {
             break Some(error.to_string());
         };
-        let message = format!("{error} · retry {}/3 in {delay}s", retries.count);
+        let message = format!(
+            "{error} · retry {}/{} in {delay}s",
+            retries.count, retries.max
+        );
         let _ = tx.send((f.id, Update::Log(message))).await;
         let _ = tx
             .send((f.id, Update::State(Status::Retrying(retries.count))))
@@ -400,7 +414,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn retry_budget_resets_only_after_stable_connection() {
-        let mut retries = Retries::default();
+        let mut retries = Retries::new(3);
         let mut attempt = Attempt {
             ready: None,
             permanent: false,
@@ -414,12 +428,32 @@ mod tests {
         attempt.ready = Some(Instant::now());
         tokio::time::advance(Duration::from_secs(29)).await;
         assert_eq!(retries.next_delay(&attempt, &error), Some(4));
+        assert_eq!(retries.next_delay(&attempt, &error), None);
         attempt.ready = Some(Instant::now());
         tokio::time::advance(STABLE).await;
         assert_eq!(retries.next_delay(&attempt, &error), Some(1));
         attempt.permanent = true;
         assert_eq!(retries.next_delay(&attempt, &error), None);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_limits_and_capped_backoff() {
+        let attempt = Attempt {
+            ready: Some(Instant::now()),
+            permanent: false,
+        };
+        let error = Failure::Exited("disconnected".into());
+        assert_eq!(Retries::new(0).next_delay(&attempt, &error), None);
+        let mut retries = Retries::new(u8::MAX);
+        for delay in [1, 2, 4, 8, 16] {
+            assert_eq!(retries.next_delay(&attempt, &error), Some(delay));
+        }
+        for _ in 5..u8::MAX {
+            assert_eq!(retries.next_delay(&attempt, &error), Some(30));
+        }
+        assert_eq!(retries.next_delay(&attempt, &error), None);
+    }
+
     #[test]
     fn bounded_logs() {
         let mut session = Session::default();
