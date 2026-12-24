@@ -12,6 +12,21 @@ use crate::{
 #[derive(Clone)]
 pub struct Kubectl(pub PathBuf);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Permission {
+    Allowed,
+    Denied,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Permissions {
+    pub services: Permission,
+    pub pods: Permission,
+    pub port_forward: Permission,
+}
+
 impl Default for Kubectl {
     fn default() -> Self {
         Self(
@@ -62,6 +77,42 @@ impl Kubectl {
             .arg(format!("{}/{}", f.kind.resource(), f.target))
             .arg(format!("{}:{}", f.local_port, f.remote_port));
         cmd
+    }
+
+    async fn can_i(&self, context: &str, namespace: &str, args: &[&str]) -> Permission {
+        let mut cmd = self.command();
+        cmd.arg(format!("--context={context}"))
+            .arg(format!("--namespace={namespace}"))
+            .arg("--request-timeout=5s")
+            .args(["auth", "can-i"])
+            .args(args);
+        let Ok(Ok(output)) = timeout(Duration::from_secs(8), cmd.output()).await else {
+            return Permission::Unknown;
+        };
+        // A denied review and a failed request can both exit with status 1.
+        let answer = String::from_utf8_lossy(&output.stdout);
+        match (output.status.code(), answer.split_whitespace().next()) {
+            (Some(0), Some("yes")) => Permission::Allowed,
+            (Some(0 | 1), Some("no")) => Permission::Denied,
+            _ => Permission::Unknown,
+        }
+    }
+
+    pub async fn permissions(&self, context: &str, namespace: &str) -> Permissions {
+        let (services, pods, port_forward) = tokio::join!(
+            self.can_i(context, namespace, &["list", "services"]),
+            self.can_i(context, namespace, &["list", "pods"]),
+            self.can_i(
+                context,
+                namespace,
+                &["create", "pods", "--subresource=portforward"]
+            ),
+        );
+        Permissions {
+            services,
+            pods,
+            port_forward,
+        }
     }
 
     pub async fn discover(

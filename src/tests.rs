@@ -16,7 +16,7 @@ use crate::{
     config::{Config, Kind, Profile, sample},
     editor::{Editor, Field},
     forward::{Manager, Status},
-    kube::Kubectl,
+    kube::{Kubectl, Permission, Permissions},
     ui,
 };
 
@@ -112,6 +112,11 @@ async fn choose(app: &mut App, search: &str) {
 
 async fn select_item(app: &mut App, search: &str) {
     type_keys(app, search);
+    finish_lookup(app).await;
+    key(app, KeyCode::Enter);
+}
+
+async fn finish_lookup(app: &mut App) {
     timeout(Duration::from_secs(5), async {
         while editor(app).loading() {
             app.next().await;
@@ -119,7 +124,6 @@ async fn select_item(app: &mut App, search: &str) {
     })
     .await
     .unwrap();
-    key(app, KeyCode::Enter);
 }
 
 fn editor(app: &App) -> &Editor {
@@ -129,17 +133,103 @@ fn editor(app: &App) -> &Editor {
     editor
 }
 
+async fn checked_permissions(app: &mut App) -> Permissions {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(permissions) = editor(app).permissions() {
+                return permissions;
+            }
+            app.next().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn namespace_permission_preview_follows_selection_and_context() {
+    use Permission::{Allowed, Denied, Unknown};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::open(dir.path().join("config.toml"), compile_fixture(dir.path())).unwrap();
+    type_keys(&mut app, "aAPI");
+    finish_lookup(&mut app).await;
+    assert!(editor(&app).permission_namespace().is_none());
+    type_keys(&mut app, "\t\t");
+    key(&mut app, KeyCode::F(2));
+    finish_lookup(&mut app).await;
+    assert_eq!(editor(&app).permission_namespace(), Some("ops"));
+    assert!(render(&mut app, 80, 24).contains("Checking permissions"));
+    let ops = checked_permissions(&mut app).await;
+    assert_eq!(
+        ops,
+        Permissions {
+            services: Allowed,
+            pods: Denied,
+            port_forward: Unknown
+        }
+    );
+    let screen = render(&mut app, 80, 24);
+    assert!(
+        screen.contains("Services Allowed  Pods Denied  Forward Unknown"),
+        "{screen}"
+    );
+    key(&mut app, KeyCode::Down);
+    assert_eq!(editor(&app).permission_namespace(), Some("qa"));
+    assert!(editor(&app).permissions().is_none());
+    let qa = checked_permissions(&mut app).await;
+    assert_eq!(
+        qa,
+        Permissions {
+            services: Denied,
+            pods: Allowed,
+            port_forward: Allowed
+        }
+    );
+    assert_eq!(editor(&app).value(Field::Namespace), "ops");
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(editor(&app).permissions(), Some(ops));
+    choose(&mut app, "qa").await;
+    assert_eq!(editor(&app).permissions(), Some(qa));
+    let screen = render(&mut app, 40, 13);
+    assert!(screen.contains("Svc No  Pod Yes  Fwd Yes"), "{screen}");
+    key(&mut app, KeyCode::F(5));
+    assert!(editor(&app).permissions().is_none());
+    assert_eq!(checked_permissions(&mut app).await, qa);
+    key(&mut app, KeyCode::BackTab);
+    choose(&mut app, "dev").await;
+    type_keys(&mut app, "\t");
+    app.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    app.event(Event::Paste("qa".into()));
+    assert!(editor(&app).permission_namespace().is_none());
+    key(&mut app, KeyCode::Tab);
+    assert!(editor(&app).permissions().is_none());
+    assert_eq!(
+        checked_permissions(&mut app).await,
+        Permissions {
+            services: Allowed,
+            pods: Allowed,
+            port_forward: Denied,
+        }
+    );
+    assert!(app.manager.access_log.is_empty());
+    type_keys(&mut app, "\tapi\t80\t8080\n");
+    assert_eq!(app.selected().unwrap().namespace, "qa");
+}
+
 #[tokio::test]
 async fn kubectl_defaults_and_scoped_selection() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let mut app = App::open(path.clone(), compile_fixture(dir.path())).unwrap();
     type_keys(&mut app, "aAPI\t");
-    app.next().await;
+    finish_lookup(&mut app).await;
     assert_eq!(editor(&app).value(Field::Context), "staging");
     assert_eq!(editor(&app).value(Field::Namespace), "ops");
     key(&mut app, KeyCode::F(2));
-    app.next().await;
+    finish_lookup(&mut app).await;
     let screen = render(&mut app, 80, 24);
     assert!(screen.contains("* staging  (ops)"), "{screen}");
     type_keys(&mut app, "\x1b\t");
@@ -180,19 +270,19 @@ async fn browse_pods_and_choose_declared_tcp_port() {
     choose(&mut app, "qa").await;
     key(&mut app, KeyCode::Tab);
     key(&mut app, KeyCode::F(2));
-    app.next().await;
+    finish_lookup(&mut app).await;
     let screen = render(&mut app, 80, 24);
     assert!(screen.contains("Find Services") && screen.contains("worker"));
     assert!(screen.contains("staging · qa"), "{screen}");
     key(&mut app, KeyCode::Tab);
-    app.next().await;
+    finish_lookup(&mut app).await;
     let screen = render(&mut app, 40, 13);
     assert!(
         screen.contains("Find Pods") && screen.contains("worker-0"),
         "{screen}"
     );
     select_item(&mut app, "worker").await;
-    app.next().await;
+    finish_lookup(&mut app).await;
     let screen = render(&mut app, 80, 24);
     assert!(screen.contains("TCP ports · pod/worker-0"), "{screen}");
     assert_eq!(screen.matches("8080").count(), 1);
@@ -215,7 +305,7 @@ async fn browse_pods_and_choose_declared_tcp_port() {
     key(&mut app, KeyCode::F(2));
     select_item(&mut app, "no-ports").await;
     assert_eq!(editor(&app).value(Field::Remote), "");
-    app.next().await;
+    finish_lookup(&mut app).await;
     assert!(render(&mut app, 40, 13).contains("No TCP ports declared"));
     type_keys(&mut app, "\x1b7654");
     assert_eq!(editor(&app).value(Field::Remote), "7654");
@@ -234,7 +324,7 @@ async fn access_log_survives_picker_and_unsaved_forward() {
     let mut app = App::open(dir.path().join("config.toml"), compile_fixture(dir.path())).unwrap();
     type_keys(&mut app, "aTest\tlimited\t");
     key(&mut app, KeyCode::F(2));
-    app.next().await;
+    finish_lookup(&mut app).await;
     let screen = render(&mut app, 80, 24);
     assert!(
         screen.contains("[WARN] Forbidden") && screen.contains("list namespaces"),
@@ -246,7 +336,7 @@ async fn access_log_survives_picker_and_unsaved_forward() {
     type_keys(&mut app, "\x1bprivate\t\t");
     key(&mut app, KeyCode::F(2));
     select_item(&mut app, "api").await;
-    app.next().await;
+    finish_lookup(&mut app).await;
     let screen = render(&mut app, 80, 24);
     assert!(screen.contains("get service/api") && screen.contains("limited / private"));
     assert!(screen.contains("Esc to enter manually"));
@@ -254,7 +344,7 @@ async fn access_log_survives_picker_and_unsaved_forward() {
     key(&mut app, KeyCode::BackTab);
     key(&mut app, KeyCode::F(2));
     select_item(&mut app, "expired").await;
-    app.next().await;
+    finish_lookup(&mut app).await;
     let screen = render(&mut app, 80, 24);
     assert!(screen.contains("[ERROR] Unauthorized") && screen.contains("sign in again"));
     type_keys(&mut app, "\x1b\x1b");
@@ -281,10 +371,13 @@ async fn manual_entry_without_kubectl() {
     )
     .unwrap();
     type_keys(&mut app, "a");
-    app.next().await;
+    finish_lookup(&mut app).await;
     assert!(editor(&app).error.contains("Cannot run kubectl"));
     assert!(app.manager.access_log.is_empty());
-    type_keys(&mut app, "api\tmanual\tbackend\t\tapi\t80\t8080\n");
+    type_keys(&mut app, "api\tmanual\tbackend\t");
+    assert_eq!(checked_permissions(&mut app).await, Permissions::default());
+    assert!(render(&mut app, 80, 24).contains("Services Unknown  Pods Unknown  Forward Unknown"));
+    type_keys(&mut app, "\tapi\t80\t8080\n");
     assert_eq!(app.selected().unwrap().context, "manual");
 }
 
@@ -322,6 +415,86 @@ fn compile_fixture(dir: &Path) -> Kubectl {
 }
 
 #[tokio::test]
+async fn retry_limit_is_saved_per_forward_and_applied_after_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let kube = compile_fixture(dir.path());
+    let mut app = App::open(path.clone(), kube.clone()).unwrap();
+    let [local, other, ..] = free_ports();
+    type_keys(
+        &mut app,
+        &format!("aTest\tdev\tqa\t\tunstable\t80\t{local}\t"),
+    );
+    assert_eq!(editor(&app).field, Field::MaxRetries);
+    assert_eq!(editor(&app).value(Field::MaxRetries), "3");
+    let screen = render(&mut app, 40, 13);
+    assert!(
+        screen.contains("Max retries") && screen.contains("0 = no retry"),
+        "{screen}"
+    );
+    key(&mut app, KeyCode::Backspace);
+    type_keys(&mut app, "256\n");
+    assert!(render(&mut app, 40, 13).contains("Max retries must be 0-255"));
+    app.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    type_keys(&mut app, "1\n");
+    type_keys(
+        &mut app,
+        &format!("aOffline\tdev\tqa\t\toffline\t80\t{other}\n"),
+    );
+
+    let mut app = App::open(path.clone(), kube).unwrap();
+    let id = app.selected().unwrap().id;
+    assert_eq!(app.selected().unwrap().max_retries, 1);
+    let offline = &app.profile().forwards[1];
+    assert_eq!(offline.max_retries, 3);
+    let offline_id = offline.id;
+    type_keys(&mut app, "s");
+    until(&mut app.manager, id, Status::Retrying(1)).await;
+    assert!(render(&mut app, 40, 13).contains("Retry 1/1"));
+    until(&mut app.manager, id, Status::Failed).await;
+    until(&mut app.manager, offline_id, Status::Failed).await;
+    let logs = &app.manager.session(id).unwrap().logs;
+    assert!(logs.iter().any(|s| s.contains("retry 1/1 in 1s")));
+    assert_eq!(
+        logs.iter()
+            .filter(|s| s.contains("Forwarding from"))
+            .count(),
+        2
+    );
+    assert!(
+        !app.manager
+            .session(offline_id)
+            .unwrap()
+            .logs
+            .iter()
+            .any(|s| s.contains("retry"))
+    );
+
+    type_keys(&mut app, "e");
+    key(&mut app, KeyCode::BackTab);
+    assert_eq!(editor(&app).value(Field::MaxRetries), "1");
+    key(&mut app, KeyCode::Backspace);
+    type_keys(&mut app, "0\n");
+    assert_eq!(
+        Config::load(&path).unwrap().profiles[0].forwards[0].max_retries,
+        0
+    );
+    type_keys(&mut app, " ");
+    until(&mut app.manager, id, Status::Failed).await;
+    let logs = &app.manager.session(id).unwrap().logs;
+    assert_eq!(
+        logs.iter()
+            .filter(|s| s.contains("Forwarding from"))
+            .count(),
+        1
+    );
+    assert!(!logs.iter().any(|s| s.contains("retry")));
+}
+
+#[tokio::test]
 async fn discovery_profile_lifecycle_and_retries() {
     let dir = tempfile::tempdir().unwrap();
     let kube = compile_fixture(dir.path());
@@ -333,7 +506,7 @@ async fn discovery_profile_lifecycle_and_retries() {
     choose(&mut app, "back").await;
     type_keys(&mut app, "\t \t");
     key(&mut app, KeyCode::F(2));
-    app.next().await;
+    finish_lookup(&mut app).await;
     let screen = render(&mut app, 80, 24);
     assert!(screen.contains("[WARN] Forbidden") && screen.contains("list pods"));
     assert!(app.manager.access_log[0].contains("team/dev / backend"));
@@ -341,7 +514,7 @@ async fn discovery_profile_lifecycle_and_retries() {
     select_item(&mut app, "api").await;
     assert_eq!(editor(&app).kind, Kind::Service);
     assert_eq!(editor(&app).field, Field::Remote);
-    app.next().await;
+    finish_lookup(&mut app).await;
     let screen = render(&mut app, 80, 24);
     assert!(screen.contains("TCP ports · service/api"), "{screen}");
     assert!(screen.contains("80 (http)") && screen.contains("443 (https)"));

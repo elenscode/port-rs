@@ -33,9 +33,9 @@ pub enum Dialog {
 }
 
 impl Dialog {
-    async fn lookup(&mut self) -> Option<AccessError> {
+    async fn lookup(&mut self, kube: &Kubectl) -> Option<AccessError> {
         if let Self::Edit(editor) = self {
-            return editor.receive().await;
+            return editor.receive(kube).await;
         }
         pending().await
     }
@@ -57,7 +57,7 @@ impl App {
     pub async fn next(&mut self) {
         tokio::select! {
             _ = self.manager.next() => self.manager.drain_ready(),
-            issue = self.dialog.lookup() => {
+            issue = self.dialog.lookup(&self.kube) => {
                 if let Some(issue) = issue {
                     self.manager.record_access(&issue);
                 }
